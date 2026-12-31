@@ -53,6 +53,9 @@ MSM = "https://openmeteo.s3.amazonaws.com/data/jma_msm"
 MSM_HOURS = 114  # 1ファイルに入っている時間数
 WIND = "wind_u_component_10m", "wind_v_component_10m"
 MAX_WIND = 40  # 風の画像の値255が表す速さ(m/s)。0は逆向きの同じ速さ
+RAIN = "precipitation", "temperature_2m", "relative_humidity_2m"
+STORM_RAIN = 25  # 成熟した積乱雲の芯の下に補う降水の強さ(mm/h)。観測ではなく目安
+MAX_RAIN = 100  # 降水の画像の赤の値255が表す強さ(mm/h)。値は平方根で詰める
 MSM_SOUTH, MSM_WEST, MSM_DLAT, MSM_DLON = 22.4, 120.0, 0.05, 0.0625
 
 ECMWF = "https://openmeteo.s3.amazonaws.com/data/ecmwf_ifs025"
@@ -192,6 +195,40 @@ def read_msm(time, bounds, step, folder=None):
 def read_wind(time, bounds, step, folder=None):
     """MSMの地上10mの風(m/s)。東向きと北向きの成分"""
     return msm_fields(WIND, time, bounds, step, folder)
+
+
+def wet_bulb(temperature, humidity):
+    """湿球温度(℃)。雨と雪の境目は、気温よりこちらによく従う。Stull (2011) の近似式"""
+    t, h = temperature, np.clip(humidity, 5, 99)
+    return t * np.arctan(0.151977 * np.sqrt(h + 8.313659)) + np.arctan(t + h) - np.arctan(h - 1.676331) + 0.00391838 * h**1.5 * np.arctan(0.023101 * h) - 4.686035
+
+
+def read_rain(time, bounds, step, folder, observed=None):
+    """MSMの降水の強さ(mm/h)、地上の湿球温度(℃)、モデルの地面の標高(m)。
+
+    observedに(観測, 芯, 発達段階, 観測の格子間隔)を渡すと、雲のない所の降水を消し、成熟した積乱雲の下に降水を補う。
+    """
+    from omfiles import OmFileReader
+
+    # 降水量は、その時刻までの1時間の合計。30分前の強さとみなす
+    rate, *_ = msm_fields(RAIN[:1], time + timedelta(minutes=30), bounds, step, folder)
+    temperature, humidity = msm_fields(RAIN[1:], time, bounds, step, folder)
+    west, south, east, north = bounds
+    lat = north - (np.arange(rate.shape[0]) + 0.5) * step
+    lon = west + (np.arange(rate.shape[1]) + 0.5) * step
+    at = np.meshgrid((lat - MSM_SOUTH) / MSM_DLAT, (lon - MSM_WEST) / MSM_DLON, indexing="ij")
+    ground = ndimage.map_coordinates(OmFileReader(str(Path(folder) / "HSURF.om"))[:], at, order=1, mode="nearest")
+    rate = np.nan_to_num(rate)
+    if observed:
+        g, core, stage, fine = observed
+        at = np.meshgrid((np.arange(rate.shape[0]) + 0.5) * step / fine - 0.5, (np.arange(rate.shape[1]) + 0.5) * step / fine - 0.5, indexing="ij")
+        blur = lambda v, km: ndimage.map_coordinates(ndimage.gaussian_filter(v.astype(np.float32), km / (fine * 111)), at, order=1, mode="nearest")
+        cloudy = blur(g["CldTopHght"] > 1000, 6)
+        rate = rate * np.clip((cloudy - 0.3) / 0.4, 0, 1)
+        # 発達期の雲からはまだ降らず、衰えると弱まる
+        mature = np.clip(1 - np.abs(stage - 0.5) * 2, 0, 1) * np.clip((g["CldTopHght"] - 5000) / 7000, 0, 1)
+        rate = np.maximum(rate, STORM_RAIN * blur(core * mature, 2.5))
+    return np.where(rate < 0.1, 0, rate), wet_bulb(temperature, humidity), np.maximum(ground, 0)
 
 
 def cape_chunks(time):
@@ -550,6 +587,11 @@ def save_wind(path, east, north):
     """赤が東向き、緑が北向きの風"""
     scaled = [np.nan_to_num(v) / MAX_WIND / 2 + 0.5 for v in (east, north)]
     save(path, np.stack([*scaled, np.zeros_like(scaled[0])], -1))
+
+
+def save_rain(path, rate, wet, ground):
+    """赤が降水の強さ(平方根)、緑が湿球温度(-40〜40℃)、青が地面の標高(0〜4000m)"""
+    save(path, np.stack([np.sqrt(rate / MAX_RAIN), np.nan_to_num(wet, nan=20) / 80 + 0.5, ground / 4000], -1))
 
 
 def load(time, bounds, step, folder=None):

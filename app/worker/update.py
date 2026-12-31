@@ -11,6 +11,7 @@
   <日付>-<時刻>-storms-<印>.png      積乱雲。10分ごと
   <日付>-<時刻>-layers-<印>.png      下層・中層・上層の雲。30分ごとと、両端の時刻
   <日付>-<時刻>-wind-<印>.png        地上10mの風。1時間ごと
+  <日付>-<時刻>-rain-<印>.png        雨と雪。layersと同じ時刻
 中身が変わると<印>も変わるので、画像はいつまでもキャッシュしてよい。
 
 読んだ観測と途中の結果は--cacheに置き、使わなくなったものから消す。
@@ -40,8 +41,9 @@ FIELDS = {"CldTopHght": np.int16, "CldOptDpth": np.float16, "CloudType": np.uint
 STAMP = "%Y%m%d-%H%M"
 # 前の画面を開いている人のために、latest.jsonから外れた画像もしばらく残す
 GRACE = timedelta(hours=1)
-# 予報のファイルを読み直す間隔(秒)。MSMは3時間、ECMWFは6時間ごとに更新される
 WIND_STEP = 0.1  # 風の格子間隔(度)
+RAIN_STEP = 0.05  # 雨と雪の格子間隔(度)
+# 予報のファイルを読み直す間隔(秒)。MSMは3時間、ECMWFは6時間ごとに更新される
 MODEL_LIFETIME = 3 * 3600
 # 読み直せないとき、前に読んだ予報を使い続ける時間(秒)
 MODEL_LIMIT = 36 * 3600
@@ -172,6 +174,22 @@ class Updater:
             images.append((t, path))
         return images
 
+    def rain(self, times, grid, frame):
+        """雨と雪の画像。@returns [(時刻, 画像)]。読めなければ空"""
+        hours = {t.replace(minute=0) + timedelta(hours=n) for t in times for n in (0, 1, 2)}
+        chunks = {int(t.replace(tzinfo=timezone.utc).timestamp()) // 3600 // himawari.MSM_HOURS for t in hours}
+        wanted = {f"{name}-{c}.om": f"{himawari.MSM}/{name}/chunk_{c}.om" for c in chunks for name in himawari.RAIN}
+        folder = self.model_files({**wanted, "HSURF.om": f"{himawari.MSM}/static/HSURF.om"})
+        images = []
+        for t in times if folder else ():
+            _, core, _, stage = read_frame(frame[t])
+            rate, wet, ground = himawari.read_rain(t, self.args.bounds, RAIN_STEP, folder, (read_grid(grid(t)), core, stage, self.args.step))
+            path = self.args.output / f"{stamp(t)}-rain-{digest(rate.round(1).tobytes(), wet.round(1).tobytes())}.png"
+            if not path.exists():
+                write(path, lambda p: himawari.save_rain(p, rate, wet, ground))
+            images.append((t, path))
+        return images
+
     def cape(self, times):
         chunks = {chunk for t in times for chunk, *_ in himawari.cape_chunks(t)}
         return self.model_files({f"cape-{c}.om": f"{himawari.ECMWF}/cape/chunk_{c}.om" for c in chunks})
@@ -238,13 +256,18 @@ class Updater:
         except Exception as error:  # 風がなくても、空は見せられる
             print(f"注意: 風を読めませんでした({error!r})", flush=True)
             wind = []
-        self.publish(now, shown, layered, images, motion, wind, himawari.credit_line(msm or wind, cape))
-        self.clean(newest, {grid(t) for t in have} | {*frame.values()} | {*motion.values()}, {p for pair in images.values() for p in pair} | {p for _, p in wind})
+        try:
+            rain = self.rain(layered, grid, frame)
+        except Exception as error:
+            print(f"注意: 雨と雪を読めませんでした({error!r})", flush=True)
+            rain = []
+        self.publish(now, shown, layered, images, motion, wind, rain, himawari.credit_line(msm or wind or rain, cape))
+        self.clean(newest, {grid(t) for t in have} | {*frame.values()} | {*motion.values()}, {p for pair in images.values() for p in pair} | {p for _, p in wind + rain})
         delay = (now - newest).total_seconds() / 60
         print(f"{now:%H:%M:%S} UTC 最新は{newest:%m-%d %H:%M}({delay:.0f}分前)。観測{fetched}時刻を読み、画像を{len(jobs)}時刻分作った。{clock.time() - began:.0f}秒", flush=True)
         return newest
 
-    def publish(self, now, shown, layered, images, motion, wind, credit):
+    def publish(self, now, shown, layered, images, motion, wind, rain, credit):
         def entries(times, kind):
             out = []
             for i, t in enumerate(times):
@@ -258,13 +281,15 @@ class Updater:
                 out.append(entry)
             return out
 
+        still = lambda items: [{"time": f"{t:%Y-%m-%dT%H:%M:00Z}", "image": path.name} for t, path in items]
         west, south, east, north = self.args.bounds
         meta = {
             "updated": f"{now:%Y-%m-%dT%H:%M:%SZ}", "west": west, "south": south, "east": east, "north": north,
             "maxHeight": himawari.MAX_HEIGHT,
             "credit": credit,
             "storms": entries(shown, 0), "layers": entries(layered, 1),
-            "maxWind": himawari.MAX_WIND, "wind": [{"time": f"{t:%Y-%m-%dT%H:%M:00Z}", "image": path.name} for t, path in wind],
+            "maxWind": himawari.MAX_WIND, "wind": still(wind),
+            "maxRain": himawari.MAX_RAIN, "rain": still(rain),
         }
         write(self.args.output / "latest.json", lambda p: p.write_text(json.dumps(meta, separators=(",", ":")) + "\n"))
 
@@ -274,7 +299,7 @@ class Updater:
             if path not in cached:
                 path.unlink()
         for path in self.args.output.glob("*.png"):
-            if re.fullmatch(r"\d{8}-\d{4}-(storms|layers|wind)-[0-9a-f]{10}\.png", path.name) and path not in images:
+            if re.fullmatch(r"\d{8}-\d{4}-(storms|layers|wind|rain)-[0-9a-f]{10}\.png", path.name) and path not in images:
                 if clock.time() - path.stat().st_mtime > GRACE.total_seconds():
                     path.unlink()
 
