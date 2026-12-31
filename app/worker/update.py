@@ -11,7 +11,7 @@
   <日付>-<時刻>-storms-<印>.png      積乱雲。10分ごと
   <日付>-<時刻>-layers-<印>.png      下層・中層・上層の雲。30分ごとと、両端の時刻
   <日付>-<時刻>-wind-<印>.png        地上10mの風。1時間ごと
-  <日付>-<時刻>-rain-<印>.png        雨と雪。layersと同じ時刻
+  <日付>-<時刻>-rain-<印>.png        雨と雪。10分ごと。レーダーの観測がなければ予報だけで作る
 中身が変わると<印>も変わるので、画像はいつまでもキャッシュしてよい。
 
 読んだ観測と途中の結果は--cacheに置き、使わなくなったものから消す。
@@ -35,14 +35,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import himawari_clouds as himawari  # noqa: E402
 
-VERSION = 2  # 画像の作り方を変えたら増やす。cacheと画像がすべて作り直される
+VERSION = 3  # 画像の作り方を変えたら増やす。cacheと画像がすべて作り直される
 EVERY = timedelta(minutes=10)
 FIELDS = {"CldTopHght": np.int16, "CldOptDpth": np.float16, "CloudType": np.uint8}
 STAMP = "%Y%m%d-%H%M"
 # 前の画面を開いている人のために、latest.jsonから外れた画像もしばらく残す
 GRACE = timedelta(hours=1)
 WIND_STEP = 0.1  # 風の格子間隔(度)
-RAIN_STEP = 0.05  # 雨と雪の格子間隔(度)
+RAIN_STEP = 0.04  # 雨と雪の格子間隔(度)
 # 予報のファイルを読み直す間隔(秒)。MSMは3時間、ECMWFは6時間ごとに更新される
 MODEL_LIFETIME = 3 * 3600
 # 読み直せないとき、前に読んだ予報を使い続ける時間(秒)
@@ -174,16 +174,33 @@ class Updater:
             images.append((t, path))
         return images
 
-    def rain(self, times, grid, frame):
-        """雨と雪の画像。@returns [(時刻, 画像)]。読めなければ空"""
+    def nowcast(self, times):
+        """レーダーで観測した降水。@returns {時刻: cacheの中のファイル}。読めなかった時刻は入らない"""
+        found = {}
+        for t in reversed(times):
+            path = self.path("nowcast", t)
+            if not path.exists():
+                try:
+                    rate = himawari.read_nowcast(t, self.args.bounds, RAIN_STEP)
+                except Exception as error:
+                    print(f"注意: {t:%m-%d %H:%M} UTCのナウキャストを読めませんでした({error!r})", flush=True)
+                    if not found:  # 新しい時刻から順に見ている。最初に失敗したら、置き場所が変わったか、つながらない
+                        break
+                    continue
+                save_arrays(path, rate=rate.astype(np.float32))
+            found[t] = path
+        return found
+
+    def rain(self, times, grid, radar):
+        """雨と雪の画像。radarはnowcastの結果。@returns [(時刻, 画像)]。読めなければ空"""
         hours = {t.replace(minute=0) + timedelta(hours=n) for t in times for n in (0, 1, 2)}
         chunks = {int(t.replace(tzinfo=timezone.utc).timestamp()) // 3600 // himawari.MSM_HOURS for t in hours}
         wanted = {f"{name}-{c}.om": f"{himawari.MSM}/{name}/chunk_{c}.om" for c in chunks for name in himawari.RAIN}
         folder = self.model_files({**wanted, "HSURF.om": f"{himawari.MSM}/static/HSURF.om"})
         images = []
         for t in times if folder else ():
-            _, core, _, stage = read_frame(frame[t])
-            rate, wet, ground = himawari.read_rain(t, self.args.bounds, RAIN_STEP, folder, (read_grid(grid(t)), core, stage, self.args.step))
+            seen = np.load(radar[t])["rate"] if t in radar else None
+            rate, wet, ground = himawari.read_rain(t, self.args.bounds, RAIN_STEP, folder, (read_grid(grid(t)), self.args.step), seen)
             path = self.args.output / f"{stamp(t)}-rain-{digest(rate.round(1).tobytes(), wet.round(1).tobytes())}.png"
             if not path.exists():
                 write(path, lambda p: himawari.save_rain(p, rate, wet, ground))
@@ -256,18 +273,19 @@ class Updater:
         except Exception as error:  # 風がなくても、空は見せられる
             print(f"注意: 風を読めませんでした({error!r})", flush=True)
             wind = []
+        radar = self.nowcast(shown)
         try:
-            rain = self.rain(layered, grid, frame)
+            rain = self.rain(sorted(radar) or layered, grid, radar)
         except Exception as error:
             print(f"注意: 雨と雪を読めませんでした({error!r})", flush=True)
             rain = []
-        self.publish(now, shown, layered, images, motion, wind, rain, himawari.credit_line(msm or wind or rain, cape))
-        self.clean(newest, {grid(t) for t in have} | {*frame.values()} | {*motion.values()}, {p for pair in images.values() for p in pair} | {p for _, p in wind + rain})
+        self.publish(now, shown, layered, images, motion, wind, rain, bool(radar), himawari.credit_line(msm or wind or rain, cape, radar))
+        self.clean(newest, {grid(t) for t in have} | {*frame.values()} | {*motion.values()} | {*radar.values()}, {p for pair in images.values() for p in pair} | {p for _, p in wind + rain})
         delay = (now - newest).total_seconds() / 60
         print(f"{now:%H:%M:%S} UTC 最新は{newest:%m-%d %H:%M}({delay:.0f}分前)。観測{fetched}時刻を読み、画像を{len(jobs)}時刻分作った。{clock.time() - began:.0f}秒", flush=True)
         return newest
 
-    def publish(self, now, shown, layered, images, motion, wind, rain, credit):
+    def publish(self, now, shown, layered, images, motion, wind, rain, observed, credit):
         def entries(times, kind):
             out = []
             for i, t in enumerate(times):
@@ -289,7 +307,7 @@ class Updater:
             "credit": credit,
             "storms": entries(shown, 0), "layers": entries(layered, 1),
             "maxWind": himawari.MAX_WIND, "wind": still(wind),
-            "maxRain": himawari.MAX_RAIN, "rain": still(rain),
+            "maxRain": himawari.MAX_RAIN, "rain": still(rain), "rainObserved": observed,
         }
         write(self.args.output / "latest.json", lambda p: p.write_text(json.dumps(meta, separators=(",", ":")) + "\n"))
 

@@ -35,5 +35,6 @@ python app/worker/update.py
 
 - [NOAA/NESDISのひまわり雲プロダクト](https://registry.opendata.aws/noaa-himawari/)(元の観測は気象庁のひまわり)
 - 気象庁MSMとECMWFの予報。[Open-Meteo](https://github.com/open-meteo/open-data)が公開している変換済みのデータ(CC BY 4.0)
+- 気象庁「高解像度降水ナウキャスト」(https://www.jma.go.jp/bosai/nowc/)。雨と雪の強さに、過去の観測だけを使います
 
-画像はこれらを加工したものです。
+画像はこれらを加工したものです。気象庁が作成したものではありません。

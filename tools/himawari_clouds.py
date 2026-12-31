@@ -27,19 +27,20 @@ Open-MeteoのAWSから読む(CC BY 4.0、約20〜40MB)。--no-capeで省ける�
 <出力先>.json には、各時刻の画像の名前と、次の時刻までの雲の動きが入る。
 """
 import argparse
+import gzip
 import io
 import json
 import re
 import tempfile
 import urllib.error
 import urllib.request
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import h5py
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from scipy import ndimage
 
 BUCKETS = ["https://noaa-himawari9.s3.amazonaws.com/", "https://noaa-himawari8.s3.amazonaws.com/"]
@@ -54,14 +55,25 @@ MSM_HOURS = 114  # 1ファイルに入っている時間数
 WIND = "wind_u_component_10m", "wind_v_component_10m"
 MAX_WIND = 40  # 風の画像の値255が表す速さ(m/s)。0は逆向きの同じ速さ
 RAIN = "precipitation", "temperature_2m", "relative_humidity_2m"
-STORM_RAIN = 25  # 成熟した積乱雲の芯の下に補う降水の強さ(mm/h)。観測ではなく目安
 MAX_RAIN = 100  # 降水の画像の赤の値255が表す強さ(mm/h)。値は平方根で詰める
+
+# 気象庁の高解像度降水ナウキャスト。直近3時間の観測が5分ごとにある
+NOWCAST = "https://www.jma.go.jp/bosai/jmatile/data/nowc"
+NOWCAST_ZOOM = 6  # 1画素が約2km
+# 色と、それが表す強さ(mm/h)。幅のある区分なので、その中ほどの値にする
+NOWCAST_COLORS = {
+    (242, 242, 255): 0.5, (160, 210, 255): 2.2, (33, 140, 255): 7, (0, 65, 255): 14,
+    (250, 245, 0): 24, (255, 153, 0): 39, (255, 40, 0): 63, (180, 0, 104): 90,
+}
+
 MSM_SOUTH, MSM_WEST, MSM_DLAT, MSM_DLON = 22.4, 120.0, 0.05, 0.0625
 
 ECMWF = "https://openmeteo.s3.amazonaws.com/data/ecmwf_ifs025"
 ECMWF_STEPS = 104  # 1ファイルに入っている時刻の数。3時間ごと
 # 積乱雲が育つとみなすCAPEの下限(J/kg)。2025年1〜8月の地上の実況と比べて決めた。READMEの「積乱雲の判定」を参照
 MIN_CAPE = 200
+# ひと続きの厚い雲の一部だけが不安定なとき、その部分を芯とみなすCAPEの下限
+LOCAL_CAPE = 400
 
 
 class RangeFile(io.RawIOBase):
@@ -203,10 +215,11 @@ def wet_bulb(temperature, humidity):
     return t * np.arctan(0.151977 * np.sqrt(h + 8.313659)) + np.arctan(t + h) - np.arctan(h - 1.676331) + 0.00391838 * h**1.5 * np.arctan(0.023101 * h) - 4.686035
 
 
-def read_rain(time, bounds, step, folder, observed=None):
+def read_rain(time, bounds, step, folder, observed=None, radar=None):
     """MSMの降水の強さ(mm/h)、地上の湿球温度(℃)、モデルの地面の標高(m)。
 
-    observedに(観測, 芯, 発達段階, 観測の格子間隔)を渡すと、雲のない所の降水を消し、成熟した積乱雲の下に降水を補う。
+    observedに(ひまわりの観測, その格子間隔)を渡すと、雲のない所の降水を消す。
+    radarにread_nowcastの結果を渡すと、その範囲ではレーダーの観測に置き換える。
     """
     from omfiles import OmFileReader
 
@@ -220,15 +233,66 @@ def read_rain(time, bounds, step, folder, observed=None):
     ground = ndimage.map_coordinates(OmFileReader(str(Path(folder) / "HSURF.om"))[:], at, order=1, mode="nearest")
     rate = np.nan_to_num(rate)
     if observed:
-        g, core, stage, fine = observed
+        g, fine = observed
         at = np.meshgrid((np.arange(rate.shape[0]) + 0.5) * step / fine - 0.5, (np.arange(rate.shape[1]) + 0.5) * step / fine - 0.5, indexing="ij")
         blur = lambda v, km: ndimage.map_coordinates(ndimage.gaussian_filter(v.astype(np.float32), km / (fine * 111)), at, order=1, mode="nearest")
         cloudy = blur(g["CldTopHght"] > 1000, 6)
         rate = rate * np.clip((cloudy - 0.3) / 0.4, 0, 1)
-        # 発達期の雲からはまだ降らず、衰えると弱まる
-        mature = np.clip(1 - np.abs(stage - 0.5) * 2, 0, 1) * np.clip((g["CldTopHght"] - 5000) / 7000, 0, 1)
-        rate = np.maximum(rate, STORM_RAIN * blur(core * mature, 2.5))
+    if radar is not None:
+        # 観測の範囲の縁で雨が途切れないよう、外側へ約60kmかけて予報に移る
+        outside, nearest = ndimage.distance_transform_edt(np.isnan(radar), return_indices=True)
+        weight = np.clip(1 - outside * step * 111 / 60, 0, 1)
+        rate = rate + (radar[tuple(nearest)] - rate) * weight
     return np.where(rate < 0.1, 0, rate), wet_bulb(temperature, humidity), np.maximum(ground, 0)
+
+
+def read_nowcast(time, bounds, step):
+    """レーダーなどで観測した降水の強さ(mm/h)。観測の範囲外はNaN。その時刻のデータがなければOSError"""
+    west, south, east, north = bounds
+    size = 256 * 2**NOWCAST_ZOOM
+    column = lambda lon: (lon + 180) / 360 * size
+    row = lambda lat: (1 - np.arcsinh(np.tan(np.radians(lat))) / np.pi) / 2 * size
+    moment = f"{time:%Y%m%d%H%M%S}"
+    root = f"{NOWCAST}/{moment}/none/{moment}/surf"
+
+    def get(path):
+        with urllib.request.urlopen(f"{root}/{path}", timeout=30) as response:
+            data = response.read()
+        return gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
+
+    x0, x1, y0, y1 = int(column(west)) // 256, int(column(east)) // 256, int(row(north)) // 256, int(row(south)) // 256
+    tiles = [(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+    with ThreadPoolExecutor(4) as pool:
+        blank = pool.submit(get, "hrpns_nd/data.geojson")
+        images = list(pool.map(lambda tile: get(f"hrpns/{NOWCAST_ZOOM}/{tile[0]}/{tile[1]}.png"), tiles))
+    canvas = Image.new("RGBA", ((x1 - x0 + 1) * 256, (y1 - y0 + 1) * 256))
+    for (x, y), data in zip(tiles, images):
+        canvas.paste(Image.open(io.BytesIO(data)).convert("RGBA"), ((x - x0) * 256, (y - y0) * 256))
+    pixels = np.asarray(canvas)
+    wet = pixels[..., 3] > 0
+    rate, known = np.zeros(wet.shape, np.float32), ~wet
+    for color, value in NOWCAST_COLORS.items():
+        match = wet & (pixels[..., :3] == color).all(-1)
+        rate[match] = value
+        known |= match
+    if not known.all():
+        raise ValueError("ナウキャストに知らない色があります")
+
+    # 降っていない所も範囲外も、タイルでは透明になる。範囲外は別の多角形で配られる
+    height, width = round((north - south) / step), round((east - west) / step)
+    mask = Image.new("L", (width, height))
+    draw = ImageDraw.Draw(mask)
+    for feature in json.loads(blank.result())["features"]:
+        shape = feature["geometry"]
+        for polygon in shape["coordinates"] if shape["type"] == "MultiPolygon" else [shape["coordinates"]]:
+            for i, ring in enumerate(polygon):
+                draw.polygon([((p[0] - west) / step - 0.5, (north - p[1]) / step - 0.5) for p in ring], fill=0 if i else 255)
+    lat = north - (np.arange(height) + 0.5) * step
+    lon = west + (np.arange(width) + 0.5) * step
+    at = np.meshgrid(row(lat) - y0 * 256 - 0.5, column(lon) - x0 * 256 - 0.5, indexing="ij")
+    # 格子の1マスの平均。区分の段差もならされる
+    smooth = ndimage.gaussian_filter(rate, 0.45 * step / 360 * size)
+    return np.where(np.asarray(mask) > 0, np.nan, ndimage.map_coordinates(smooth, at, order=1, mode="nearest"))
 
 
 def cape_chunks(time):
@@ -245,6 +309,7 @@ def read_cape(time, bounds, step, folder):
     # 0.25度の全球の格子。南極と西経180度から始まる
     y0, y1 = max(int((south + 90) * 4) - 5, 0), min(int((north + 90) * 4) + 6, 721)
     x0, x1 = max(int((west + 180) * 4) - 5, 0), min(int((east + 180) * 4) + 6, 1440)
+    near = np.hypot(*np.mgrid[-3:4, -3:4]) < 3.3
     total = 0
     for chunk, index, weight in cape_chunks(time):
         path = Path(folder) / f"cape-{chunk}.om"
@@ -255,7 +320,7 @@ def read_cape(time, bounds, step, folder):
             box = reader[y0:y1, x0:x1, index]
         else:  # 古いファイルは、緯度と経度が1つの軸に並ぶ
             box = np.stack([reader[y * 1440 + x0 : y * 1440 + x1, index] for y in range(y0, y1)])
-        total = total + weight * ndimage.maximum_filter(np.nan_to_num(box), 7, mode="nearest")
+        total = total + weight * ndimage.maximum_filter(np.nan_to_num(box), footprint=near, mode="nearest")
     lat = north - (np.arange(round((north - south) / step)) + 0.5) * step
     lon = west + (np.arange(round((east - west) / step)) + 0.5) * step
     at = np.meshgrid((lat + 90) * 4 - y0, (lon + 180) * 4 - x0, indexing="ij")
@@ -281,19 +346,43 @@ def fill_low(low, seen, gpv_low, km):
     return np.where(known, near * edge + np.clip(gpv + bias, 0, 1) * (1 - edge), near)
 
 
-def unstable(g):
-    """積乱雲が育つほど大気が不安定な所。CAPEがなければ、すべての場所"""
-    return g["CAPE"] >= MIN_CAPE if "CAPE" in g else True
+def mostly(label, field):
+    """番号ごとに、fieldが真の所が半分以上かを調べる"""
+    count = label.max()
+    if not count:
+        return np.zeros(label.shape, bool)
+    return np.concatenate([[False], np.nan_to_num(ndimage.mean(field, label, range(1, count + 1))) >= 0.5])[label]
+
+
+def lumps(g, km):
+    """雲を、濃く高い所を中心に、谷で分ける"""
+    solid = np.clip(g["CldOptDpth"], 0, 8) + np.maximum(g["CldTopHght"], 0) / 1500
+    solid = ndimage.gaussian_filter(solid, 8 / km)
+    peak, _ = ndimage.label(solid == ndimage.maximum_filter(solid, round(16 / km) | 1), np.ones((3, 3)))
+    depth = (solid.max() - solid) / max(solid.max(), 1e-3) * 65000
+    return ndimage.watershed_ift(depth.astype(np.uint16), peak.astype(np.int32), np.ones((3, 3)))
+
+
+def unstable(g, mask, km):
+    """maskのうち、積乱雲が育つほど大気が不安定な所。CAPEがなければ、すべて。
+
+    CAPEの境目で雲を切ると、雲と関係のない形に切り落とされる。ひと続きの雲ごと、または谷で分けたかたまりごとに決める。
+    """
+    if "CAPE" not in g or not mask.any():
+        return mask
+    label, _ = ndimage.label(mask, np.ones((3, 3)))
+    whole = mostly(label, g["CAPE"] >= MIN_CAPE)
+    return mask & (whole | mostly(np.where(mask, lumps(g, km), 0), g["CAPE"] >= LOCAL_CAPE))
 
 
 def find_cores(g, km):
     """発達した積乱雲の芯"""
     height, depth = np.maximum(g["CldTopHght"], 0), np.clip(g["CldOptDpth"], 0, None)
-    opaque = np.isin(g["CloudType"], (OPAQUE_ICE, OVERSHOOTING)) & (height > 8500) & unstable(g)
+    opaque = np.isin(g["CloudType"], (OPAQUE_ICE, OVERSHOOTING)) & (height > 8500)
     # 赤外では濃い雲の光学的厚さが8前後で頭打ちになる。6を超える所を発達した芯とみなす
     seed = opaque & (depth > 6.0)
     seed = ndimage.binary_opening(seed) | (opaque & (depth > 7.5))
-    core = opaque & (depth > 4.6) & (ndimage.distance_transform_edt(~seed) * km < 12)
+    core = unstable(g, opaque & (depth > 4.6) & (ndimage.distance_transform_edt(~seed) * km < 12), km)
     label, count = ndimage.label(core, np.ones((3, 3)))
     area = np.concatenate([[0], ndimage.sum(core, label, range(1, count + 1))]) * km**2
     return core & (area[label] > 40)  # 数画素だけのものは雲の縁の誤判定が多い
@@ -388,14 +477,14 @@ def life_stage(g, past, core, km):
         stage[mask] = 0.5 - 0.5 * growing + 0.4 * ramp(fading, 0, 0.6) * (growing == 0)
 
     # 2. 発達期: 濃く、20分前と40分前には同じ高さの雲が近くになかった小さな塔。薄い巻雲は種類で除く
-    tower = (height > 4500) & (depth > 2.5) & np.isin(g["CloudType"], (2, 3, 4, OPAQUE_ICE, OVERSHOOTING)) & unstable(g)
+    tower = (height > 4500) & (depth > 2.5) & np.isin(g["CloudType"], (2, 3, 4, OPAQUE_ICE, OVERSHOOTING))
     tower &= ~ndimage.binary_dilation(core, iterations=round(8 / km))
     label, count = ndimage.label(ndimage.binary_opening(tower))
     young = np.zeros(shape, bool)
     for i, box in enumerate(ndimage.find_objects(label), 1):
         mask = label[box] == i
         area = mask.sum() * km**2
-        if not 25 < area < 1200:
+        if not 25 < area < 1200 or ("CAPE" in g and np.median(g["CAPE"][box][mask]) < MIN_CAPE):
             continue
         now = np.percentile(height[box][mask], 80)
         old = [np.percentile(h[widen(box, round(reach / km))], 97) for (h, *_), reach in zip(before, (12, 20))]
@@ -612,9 +701,10 @@ def fetch_cape(times, folder):
         print(f"注意: ECMWFのCAPEを読めませんでした({error})。前線などの厚い雲も積乱雲とみなすことがあります")
 
 
-def credit_line(gpv, cape):
+def credit_line(gpv, cape, radar=False):
     models = [name for name, used in (("JMA MSM", gpv), ("ECMWF", cape)) if used]
-    return "JMA Himawari / NOAA NESDIS" + (f", {', '.join(models)} / Open-Meteo (CC BY 4.0)" if models else "")
+    # 気象庁のデータは、加工したことの表示が要る
+    return "JMA Himawari / NOAA NESDIS" + (", 気象庁「ナウキャスト」を加工" if radar else "") + (f", {', '.join(models)} / Open-Meteo (CC BY 4.0)" if models else "")
 
 
 def sequence_storms(job):
