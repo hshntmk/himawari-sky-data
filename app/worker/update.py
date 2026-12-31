@@ -10,6 +10,7 @@
   latest.json                        範囲、時刻ごとの画像の名前、次の時刻までの雲の動き。最後に置き換える
   <日付>-<時刻>-storms-<印>.png      積乱雲。10分ごと
   <日付>-<時刻>-layers-<印>.png      下層・中層・上層の雲。30分ごとと、両端の時刻
+  <日付>-<時刻>-wind-<印>.png        地上10mの風。1時間ごと
 中身が変わると<印>も変わるので、画像はいつまでもキャッシュしてよい。
 
 読んだ観測と途中の結果は--cacheに置き、使わなくなったものから消す。
@@ -40,6 +41,7 @@ STAMP = "%Y%m%d-%H%M"
 # 前の画面を開いている人のために、latest.jsonから外れた画像もしばらく残す
 GRACE = timedelta(hours=1)
 # 予報のファイルを読み直す間隔(秒)。MSMは3時間、ECMWFは6時間ごとに更新される
+WIND_STEP = 0.1  # 風の格子間隔(度)
 MODEL_LIFETIME = 3 * 3600
 # 読み直せないとき、前に読んだ予報を使い続ける時間(秒)
 MODEL_LIMIT = 36 * 3600
@@ -152,6 +154,24 @@ class Updater:
         chunks = {int(t.replace(tzinfo=timezone.utc).timestamp()) // 3600 // himawari.MSM_HOURS for t in hours}
         return self.model_files({f"cloud_cover_{n}-{c}.om": f"{himawari.MSM}/cloud_cover_{n}/chunk_{c}.om" for c in chunks for n in ("low", "mid")})
 
+    def wind(self, first, last):
+        """firstからlastまでを挟む、1時間ごとの風の画像。@returns [(時刻, 画像)]。読めなければ空"""
+        times, t = [], first.replace(minute=0)
+        while not times or times[-1] < last:
+            times.append(t)
+            t += timedelta(hours=1)
+        chunk = lambda t: int(t.replace(tzinfo=timezone.utc).timestamp()) // 3600 // himawari.MSM_HOURS
+        folder = self.model_files({f"{name}-{c}.om": f"{himawari.MSM}/{name}/chunk_{c}.om" for c in {chunk(t) for t in times} for name in himawari.WIND})
+        images = []
+        for t in times if folder else ():
+            east, north = himawari.read_wind(t, self.args.bounds, WIND_STEP, folder)
+            # 予報が新しくなると、同じ時刻でも中身が変わる
+            path = self.args.output / f"{stamp(t)}-wind-{digest(east.round(1).tobytes(), north.round(1).tobytes())}.png"
+            if not path.exists():
+                write(path, lambda p: himawari.save_wind(p, east, north))
+            images.append((t, path))
+        return images
+
     def cape(self, times):
         chunks = {chunk for t in times for chunk, *_ in himawari.cape_chunks(t)}
         return self.model_files({f"cape-{c}.om": f"{himawari.ECMWF}/cape/chunk_{c}.om" for c in chunks})
@@ -213,13 +233,18 @@ class Updater:
             for job in jobs:
                 job.result()
 
-        self.publish(now, shown, layered, images, motion, himawari.credit_line(msm, cape))
-        self.clean(newest, {grid(t) for t in have} | {*frame.values()} | {*motion.values()}, {p for pair in images.values() for p in pair})
+        try:
+            wind = self.wind(start, newest)
+        except Exception as error:  # 風がなくても、空は見せられる
+            print(f"注意: 風を読めませんでした({error!r})", flush=True)
+            wind = []
+        self.publish(now, shown, layered, images, motion, wind, himawari.credit_line(msm or wind, cape))
+        self.clean(newest, {grid(t) for t in have} | {*frame.values()} | {*motion.values()}, {p for pair in images.values() for p in pair} | {p for _, p in wind})
         delay = (now - newest).total_seconds() / 60
         print(f"{now:%H:%M:%S} UTC 最新は{newest:%m-%d %H:%M}({delay:.0f}分前)。観測{fetched}時刻を読み、画像を{len(jobs)}時刻分作った。{clock.time() - began:.0f}秒", flush=True)
         return newest
 
-    def publish(self, now, shown, layered, images, motion, credit):
+    def publish(self, now, shown, layered, images, motion, wind, credit):
         def entries(times, kind):
             out = []
             for i, t in enumerate(times):
@@ -239,6 +264,7 @@ class Updater:
             "maxHeight": himawari.MAX_HEIGHT,
             "credit": credit,
             "storms": entries(shown, 0), "layers": entries(layered, 1),
+            "maxWind": himawari.MAX_WIND, "wind": [{"time": f"{t:%Y-%m-%dT%H:%M:00Z}", "image": path.name} for t, path in wind],
         }
         write(self.args.output / "latest.json", lambda p: p.write_text(json.dumps(meta, separators=(",", ":")) + "\n"))
 
@@ -248,7 +274,7 @@ class Updater:
             if path not in cached:
                 path.unlink()
         for path in self.args.output.glob("*.png"):
-            if re.fullmatch(r"\d{8}-\d{4}-(storms|layers)-[0-9a-f]{10}\.png", path.name) and path not in images:
+            if re.fullmatch(r"\d{8}-\d{4}-(storms|layers|wind)-[0-9a-f]{10}\.png", path.name) and path not in images:
                 if clock.time() - path.stat().st_mtime > GRACE.total_seconds():
                     path.unlink()
 

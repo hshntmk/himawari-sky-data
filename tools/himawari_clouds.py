@@ -51,6 +51,8 @@ MAX_HEIGHT, MAX_SPREAD = 20000, 2000
 
 MSM = "https://openmeteo.s3.amazonaws.com/data/jma_msm"
 MSM_HOURS = 114  # 1ファイルに入っている時間数
+WIND = "wind_u_component_10m", "wind_v_component_10m"
+MAX_WIND = 40  # 風の画像の値255が表す速さ(m/s)。0は逆向きの同じ速さ
 MSM_SOUTH, MSM_WEST, MSM_DLAT, MSM_DLON = 22.4, 120.0, 0.05, 0.0625
 
 ECMWF = "https://openmeteo.s3.amazonaws.com/data/ecmwf_ifs025"
@@ -157,8 +159,8 @@ def download(url, path):
         Path(path).write_bytes(response.read())
 
 
-def read_msm(time, bounds, step, folder=None):
-    """MSMの下層と中層の雲量(0〜1)を、同じ格子に補間する。MSMの範囲外はNaN。folderにファイルがあれば、それを読む"""
+def msm_fields(names, time, bounds, step, folder=None):
+    """MSMの値を、時刻と位置を合わせて補間する。MSMの範囲外はNaN。folderにファイルがあれば、それを読む"""
     from omfiles import OmFileReader
 
     hour = time.replace(minute=0)
@@ -169,17 +171,27 @@ def read_msm(time, bounds, step, folder=None):
     lon = west + (np.arange(round((east - west) / step)) + 0.5) * step
     at = np.meshgrid((lat - MSM_SOUTH) / MSM_DLAT, (lon - MSM_WEST) / MSM_DLON, indexing="ij")
     result = []
-    for name in ("low", "mid"):
+    for name in names:
         total = 0
         for moment, weight in moments:
             chunk, index = divmod(int(moment.replace(tzinfo=timezone.utc).timestamp()) // 3600, MSM_HOURS)
             with tempfile.TemporaryDirectory() as temporary:
-                path = Path(folder or temporary) / f"cloud_cover_{name}-{chunk}.om"
+                path = Path(folder or temporary) / f"{name}-{chunk}.om"
                 if not path.exists():
-                    download(f"{MSM}/cloud_cover_{name}/chunk_{chunk}.om", path)
+                    download(f"{MSM}/{name}/chunk_{chunk}.om", path)
                 total = total + weight * OmFileReader(str(path))[:, :, index]  # 行は南から北
-        result.append(ndimage.map_coordinates(total / 100, at, order=1, cval=np.nan))
+        result.append(ndimage.map_coordinates(total, at, order=1, cval=np.nan))
     return result
+
+
+def read_msm(time, bounds, step, folder=None):
+    """MSMの下層と中層の雲量(0〜1)"""
+    return [v / 100 for v in msm_fields(("cloud_cover_low", "cloud_cover_mid"), time, bounds, step, folder)]
+
+
+def read_wind(time, bounds, step, folder=None):
+    """MSMの地上10mの風(m/s)。東向きと北向きの成分"""
+    return msm_fields(WIND, time, bounds, step, folder)
 
 
 def cape_chunks(time):
@@ -532,6 +544,12 @@ def save_storms(path, top, core, anvil, stage):
 def save_layers(path, amounts, tops, spread):
     half = lambda v: v[: v.shape[0] // 2 * 2, : v.shape[1] // 2 * 2].reshape(v.shape[0] // 2, 2, v.shape[1] // 2, 2, -1).mean((1, 3))
     save(path, np.concatenate([half(amounts), half(tops) / MAX_HEIGHT, half(np.stack([spread / MAX_SPREAD] * 3, -1))]))
+
+
+def save_wind(path, east, north):
+    """赤が東向き、緑が北向きの風"""
+    scaled = [np.nan_to_num(v) / MAX_WIND / 2 + 0.5 for v in (east, north)]
+    save(path, np.stack([*scaled, np.zeros_like(scaled[0])], -1))
 
 
 def load(time, bounds, step, folder=None):
