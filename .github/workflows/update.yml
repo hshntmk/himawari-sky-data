@@ -1,0 +1,61 @@
+name: 空のデータを更新
+
+on:
+  schedule:
+    # 観測は10分ごと。毎時0分は混んで遅れやすいので避ける
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 途中の結果を引き継ぐので、同時に2つ動かさない
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    # Cloudflareの設定が済むまで、定期実行は何もしない。手動では変換だけを試せる
+    if: vars.CLOUDFLARE_ACCOUNT_ID != '' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 前回の結果を戻す
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            app/cache
+            app/data
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
+
+      - name: 観測を画像にする
+        run: python app/worker/update.py
+
+      - name: 結果を残す
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            app/cache
+            app/data
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Cloudflareへ置く
+        if: vars.CLOUDFLARE_ACCOUNT_ID != ''
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          cp _headers app/data/
+          npx --yes wrangler@4.177.0 deploy
